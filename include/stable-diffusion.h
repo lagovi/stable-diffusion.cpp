@@ -444,6 +444,13 @@ typedef struct {
     bool circular_x;
     bool circular_y;
     sd_image_preprocess_params_t image_preprocess;
+    /* sequential process isolation (phase runs): "", "text", "dit", "vae" */
+    const char* phase;
+    const char* embeds_save;   /* phase=text: dump prompt embeds (f32 raw) */
+    const char* embeds_load;   /* phase=dit:  load prompt embeds */
+    const char* latents_save;  /* phase=dit:  dump diffusion latents (f32 raw) */
+    const char* latents_load;  /* phase=vae:  load diffusion latents */
+    const char* noise_load;    /* phase=dit:  override initial noise (reference parity) */
 } sd_img_gen_params_t;
 
 typedef struct {

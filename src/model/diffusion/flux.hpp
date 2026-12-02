@@ -62,6 +62,12 @@ namespace Flux {
         bool pulid_enabled        = false;
         int pulid_double_interval = 2;
         int pulid_single_interval = 4;
+        // эталон (diffusers) casts the timestep through fp16 twice (call-site /1000
+        // and forward *1000); set for FLUX2 to reproduce the rounded values.
+        bool fp16_timestep_round = false;
+        // diffusers AdaLayerNormContinuous chunks its modulation as (scale, shift);
+        // BFL Flux1 uses (shift, scale). Set for FLUX2.
+        bool final_ada_scale_first = false;
 
         static FluxConfig detect_from_weights(const String2TensorStorage& tensor_storage_map,
                                               const std::string& prefix,
@@ -100,6 +106,8 @@ namespace Flux {
                 config.share_modulation = true;
                 config.ref_index_scale  = 10.f;
                 config.use_mlp_silu_act = true;
+                config.fp16_timestep_round   = true;
+                config.final_ada_scale_first = true;
             } else if (sd_version_is_sefi_image(version)) {
                 config.is_sefi           = true;
                 config.semantic_channels = 16;
@@ -700,10 +708,94 @@ namespace Flux {
             output = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, output, mod.gate));
             return output;
         }
+
+        // Last single_block when txt tokens are immediately discarded: only K/V are needed for txt.
+        ggml_tensor* forward_img_only(GGMLRunnerContext* ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* vec,
+                                      ggml_tensor* pe,
+                                      int64_t n_txt,
+                                      int64_t n_img,
+                                      std::vector<ModulationOut> mods = {}) {
+            if (x->ne[2] != 1 || n_txt <= 0 || n_img <= 0 || pe == nullptr || pe->ne[3] != n_txt + n_img) {
+                ggml_tensor* full = forward(ctx, x, vec, pe, nullptr, mods);
+                return ggml_view_3d(ctx->ggml_ctx, full, full->ne[0], n_img, full->ne[2],
+                                    full->nb[1], full->nb[2], n_txt * full->nb[1]);
+            }
+
+            auto linear1  = std::dynamic_pointer_cast<Linear>(blocks["linear1"]);
+            auto linear2  = std::dynamic_pointer_cast<Linear>(blocks["linear2"]);
+            auto norm     = std::dynamic_pointer_cast<QKNorm>(blocks["norm"]);
+            auto pre_norm = std::dynamic_pointer_cast<LayerNorm>(blocks["pre_norm"]);
+
+            ModulationOut mod;
+            if (!mods.empty()) {
+                mod = mods[0];
+            } else if (prune_mod) {
+                mod = get_distil_mod(ctx, vec);
+            } else {
+                auto modulation = std::dynamic_pointer_cast<Modulation>(blocks["modulation"]);
+                mod             = modulation->forward(ctx, vec)[0];
+            }
+
+            auto x_mod     = Flux::modulate(ctx->ggml_ctx, pre_norm->forward(ctx, x), mod.shift, mod.scale);
+            auto x_mod_txt = ggml_view_3d(ctx->ggml_ctx, x_mod, hidden_size, n_txt, 1, x_mod->nb[1], x_mod->nb[2], 0);
+            auto x_mod_img = ggml_view_3d(ctx->ggml_ctx, x_mod, hidden_size, n_img, 1, x_mod->nb[1], x_mod->nb[2], n_txt * x_mod->nb[1]);
+
+            auto kv_txt = linear1->forward_out_slice(ctx, x_mod_txt, hidden_size, 2 * hidden_size);
+            if (kv_txt == nullptr) {
+                ggml_tensor* full = forward(ctx, x, vec, pe, nullptr, mods);
+                return ggml_view_3d(ctx->ggml_ctx, full, full->ne[0], n_img, full->ne[2],
+                                    full->nb[1], full->nb[2], n_txt * full->nb[1]);
+            }
+            auto qkv_mlp_img = linear1->forward(ctx, x_mod_img);
+
+            int64_t head_dim = hidden_size / num_heads;
+            auto k_txt = ggml_view_4d(ctx->ggml_ctx, kv_txt, head_dim, num_heads, n_txt, 1,
+                                      kv_txt->nb[0] * head_dim, kv_txt->nb[1], kv_txt->nb[2], 0);
+            auto v_txt = ggml_view_4d(ctx->ggml_ctx, kv_txt, head_dim, num_heads, n_txt, 1,
+                                      kv_txt->nb[0] * head_dim, kv_txt->nb[1], kv_txt->nb[2], kv_txt->nb[0] * hidden_size);
+
+            auto q_img = ggml_view_4d(ctx->ggml_ctx, qkv_mlp_img, head_dim, num_heads, n_img, 1,
+                                      qkv_mlp_img->nb[0] * head_dim, qkv_mlp_img->nb[1], qkv_mlp_img->nb[2], 0);
+            auto k_img = ggml_view_4d(ctx->ggml_ctx, qkv_mlp_img, head_dim, num_heads, n_img, 1,
+                                      qkv_mlp_img->nb[0] * head_dim, qkv_mlp_img->nb[1], qkv_mlp_img->nb[2], qkv_mlp_img->nb[0] * hidden_size);
+            auto v_img = ggml_view_4d(ctx->ggml_ctx, qkv_mlp_img, head_dim, num_heads, n_img, 1,
+                                      qkv_mlp_img->nb[0] * head_dim, qkv_mlp_img->nb[1], qkv_mlp_img->nb[2], qkv_mlp_img->nb[0] * 2 * hidden_size);
+
+            q_img  = norm->query_norm(ctx, q_img);
+            k_txt  = norm->key_norm(ctx, k_txt);
+            k_img  = norm->key_norm(ctx, k_img);
+            auto k = ggml_concat(ctx->ggml_ctx, k_txt, k_img, 2);
+            auto v = ggml_concat(ctx->ggml_ctx, v_txt, v_img, 2);
+
+            auto pe_img = ggml_view_4d(ctx->ggml_ctx, pe, pe->ne[0], pe->ne[1], pe->ne[2], n_img,
+                                       pe->nb[1], pe->nb[2], pe->nb[3], n_txt * pe->nb[3]);
+            q_img       = Rope::apply_rope(ctx, q_img, pe_img, true);
+            k           = Rope::apply_rope(ctx, k, pe, true);
+            auto attn   = ggml_ext_attention_ext(ctx, q_img, k, v, num_heads, nullptr, true, ctx->flash_attn_enabled, 1.0f);
+
+            auto mlp = ggml_view_3d(ctx->ggml_ctx, qkv_mlp_img, mlp_hidden_dim * mlp_mult_factor, qkv_mlp_img->ne[1], qkv_mlp_img->ne[2],
+                                    qkv_mlp_img->nb[1], qkv_mlp_img->nb[2], hidden_size * 3 * qkv_mlp_img->nb[0]);
+            if (use_yak_mlp) {
+                mlp = ggml_ext_silu_act(ctx->ggml_ctx, mlp, false);
+            } else if (use_mlp_silu_act) {
+                mlp = ggml_ext_silu_act(ctx->ggml_ctx, mlp);
+            } else {
+                mlp = ggml_ext_gelu(ctx->ggml_ctx, mlp, true);
+            }
+            auto attn_mlp = ggml_concat(ctx->ggml_ctx, attn, mlp, 0);
+            auto output   = linear2->forward(ctx, attn_mlp);
+
+            auto x_img = ggml_view_3d(ctx->ggml_ctx, x, hidden_size, n_img, 1, x->nb[1], x->nb[2], n_txt * x->nb[1]);
+            output     = ggml_add(ctx->ggml_ctx, x_img, ggml_mul(ctx->ggml_ctx, output, mod.gate));
+            return output;
+        }
     };
 
     struct LastLayer : public GGMLBlock {
         bool prune_mod;
+        bool ada_scale_first;
 
     public:
         LastLayer(int64_t hidden_size,
@@ -711,8 +803,9 @@ namespace Flux {
                   int64_t out_channels,
                   bool prune_mod       = false,
                   bool bias            = true,
+                  bool ada_scale_first = false,
                   int64_t patch_volume = 0)
-            : prune_mod(prune_mod) {
+            : prune_mod(prune_mod), ada_scale_first(ada_scale_first) {
             blocks["norm_final"] = std::shared_ptr<GGMLBlock>(new LayerNorm(hidden_size, 1e-06f, false));
             int64_t out_dim      = (patch_volume > 0 ? patch_volume : patch_size * patch_size) * out_channels;
             blocks["linear"]     = std::shared_ptr<GGMLBlock>(new Linear(hidden_size, out_dim, bias));
@@ -748,8 +841,13 @@ namespace Flux {
 
                 auto m     = adaLN_modulation_1->forward(ctx, ggml_silu(ctx->ggml_ctx, c));  // [N, 2 * hidden_size]
                 auto m_vec = ggml_ext_chunk(ctx->ggml_ctx, m, 2, 0);
-                shift      = m_vec[0];
-                scale      = m_vec[1];
+                if (ada_scale_first) {
+                    scale = m_vec[0];  // diffusers AdaLayerNormContinuous: (scale, shift)
+                    shift = m_vec[1];
+                } else {
+                    shift = m_vec[0];  // BFL Flux1: (shift, scale)
+                    scale = m_vec[1];
+                }
             }
 
             x = Flux::modulate(ctx->ggml_ctx, norm_final->forward(ctx, x), shift, scale);
@@ -982,7 +1080,7 @@ namespace Flux {
                                                                                        config.in_channels);
 
             } else {
-                blocks["final_layer"] = std::make_shared<LastLayer>(config.hidden_size, 1, config.out_channels, config.is_chroma, !config.disable_bias);
+                blocks["final_layer"] = std::make_shared<LastLayer>(config.hidden_size, 1, config.out_channels, config.is_chroma, !config.disable_bias, config.final_ada_scale_first);
             }
 
             if (config.share_modulation) {
@@ -1017,6 +1115,21 @@ namespace Flux {
                                   std::vector<int> skip_layers  = {},
                                   ggml_tensor* pulid_id         = nullptr,
                                   float pulid_id_weight         = 1.0f) {
+            // ---- stage dumps for first-divergent-layer hunting ----
+            // SD_DUMP_DIR set + first forward call => capture stage tensors via
+            // ctx->capture_tensor; ggml_runner saves them as raw f32 files.
+            static int flux_dump_step_count = 0;
+            const bool flux_dump_step       = (getenv("SD_DUMP_DIR") != nullptr) && (flux_dump_step_count++ == 0);
+            auto flux_dbg                   = [&](const std::string& name, ggml_tensor* t) {
+                if (flux_dump_step && t != nullptr) {
+                    ctx->capture_tensor(name, t);
+                }
+            };
+            flux_dbg("in.img", img);
+            flux_dbg("in.txt", txt);
+            flux_dbg("in.t", timesteps);
+            flux_dbg("in.pe", pe);
+
             auto img_in      = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
             auto txt_in      = std::dynamic_pointer_cast<Linear>(blocks["txt_in"]);
             auto final_layer = std::dynamic_pointer_cast<LastLayer>(blocks["final_layer"]);
@@ -1059,7 +1172,22 @@ namespace Flux {
                 vec                  = dual_time_embed->forward(ctx, timestep_sem, timestep_tex);
             } else {
                 auto time_in = std::dynamic_pointer_cast<MLPEmbedder>(blocks["time_in"]);
-                vec          = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx->ggml_ctx, timesteps, 256, 10000, 1000.f));
+                ggml_tensor* t_in        = timesteps;
+                float t_time_factor      = 1000.f;
+                if (config.fp16_timestep_round) {
+                    // эталон rounds the timestep through fp16 twice: at the call site
+                    // (timestep/1000 in fp16) and inside forward (x1000 in fp16).
+                    // Reproduce both roundings, then feed the embedding raw.
+                    // ggml_scale only takes F32, so: f32(f16(sigma)) *1000 -> f16 -> f32.
+                    t_in = ggml_cast(ctx->ggml_ctx, timesteps, GGML_TYPE_F16);
+                    t_in = ggml_cast(ctx->ggml_ctx, t_in, GGML_TYPE_F32);
+                    t_in = ggml_cast(ctx->ggml_ctx,
+                                     ggml_ext_scale(ctx->ggml_ctx, t_in, 1000.f),
+                                     GGML_TYPE_F16);
+                    t_in = ggml_cast(ctx->ggml_ctx, t_in, GGML_TYPE_F32);
+                    t_time_factor = 1.f;
+                }
+                vec          = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx->ggml_ctx, t_in, 256, 10000, t_time_factor));
                 if (config.guidance_embed) {
                     GGML_ASSERT(guidance != nullptr);
                     auto guidance_in = std::dynamic_pointer_cast<MLPEmbedder>(blocks["guidance_in"]);
@@ -1086,6 +1214,23 @@ namespace Flux {
                 ds_txt_mods = double_stream_modulation_txt->forward(ctx, vec);
                 ss_mods     = single_stream_modulation->forward(ctx, vec);
             }
+            if (flux_dump_step) {
+                for (size_t mi = 0; mi < ds_img_mods.size(); ++mi) {
+                    flux_dbg("mods.img.m" + std::to_string(mi) + ".shift", ds_img_mods[mi].shift);
+                    flux_dbg("mods.img.m" + std::to_string(mi) + ".scale", ds_img_mods[mi].scale);
+                    flux_dbg("mods.img.m" + std::to_string(mi) + ".gate", ds_img_mods[mi].gate);
+                }
+                for (size_t mi = 0; mi < ds_txt_mods.size(); ++mi) {
+                    flux_dbg("mods.txt.m" + std::to_string(mi) + ".shift", ds_txt_mods[mi].shift);
+                    flux_dbg("mods.txt.m" + std::to_string(mi) + ".scale", ds_txt_mods[mi].scale);
+                    flux_dbg("mods.txt.m" + std::to_string(mi) + ".gate", ds_txt_mods[mi].gate);
+                }
+                for (size_t mi = 0; mi < ss_mods.size(); ++mi) {
+                    flux_dbg("mods.ss.m" + std::to_string(mi) + ".shift", ss_mods[mi].shift);
+                    flux_dbg("mods.ss.m" + std::to_string(mi) + ".scale", ss_mods[mi].scale);
+                    flux_dbg("mods.ss.m" + std::to_string(mi) + ".gate", ss_mods[mi].gate);
+                }
+            }
 
             if (config.semantic_txt_norm) {
                 auto semantic_txt_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["txt_norm"]);
@@ -1094,6 +1239,8 @@ namespace Flux {
             }
 
             txt = txt_in->forward(ctx, txt);
+            flux_dbg("hid.img_in", img);
+            flux_dbg("hid.txt_in", txt);
             sd::ggml_graph_cut::mark_graph_cut(img, "flux.prelude", "img");
             sd::ggml_graph_cut::mark_graph_cut(txt, "flux.prelude", "txt");
             sd::ggml_graph_cut::mark_graph_cut(vec, "flux.prelude", "vec");
@@ -1115,6 +1262,8 @@ namespace Flux {
                 auto img_txt = block->forward(ctx, img, txt, vec, pe, txt_img_mask, ds_img_mods, ds_txt_mods);
                 img          = img_txt.first;   // [N, n_img_token, hidden_size]
                 txt          = img_txt.second;  // [N, n_txt_token, hidden_size]
+                flux_dbg("dblk." + std::to_string(i) + ".img", img);
+                flux_dbg("dblk." + std::to_string(i) + ".txt", txt);
                 sd::ggml_graph_cut::mark_graph_cut(img, "flux.double_blocks." + std::to_string(i), "img");
                 sd::ggml_graph_cut::mark_graph_cut(txt, "flux.double_blocks." + std::to_string(i), "txt");
 
@@ -1129,15 +1278,30 @@ namespace Flux {
             }
 
             auto txt_img            = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_img_token, hidden_size]
+            flux_dbg("concat", txt_img);
             const int64_t n_txt_tok = txt->ne[1];
+            const int64_t n_img_tok = img->ne[1];
+            bool trimmed_last       = false;
             for (int i = 0; i < config.depth_single_blocks; i++) {
                 if (skip_layers.size() > 0 && std::find(skip_layers.begin(), skip_layers.end(), i + config.depth) != skip_layers.end()) {
                     continue;
                 }
                 auto block = std::dynamic_pointer_cast<SingleStreamBlock>(blocks["single_blocks." + std::to_string(i)]);
 
-                txt_img = block->forward(ctx, txt_img, vec, pe, txt_img_mask, ss_mods);
-                sd::ggml_graph_cut::mark_graph_cut(txt_img, "flux.single_blocks." + std::to_string(i), "txt_img");
+                const bool can_trim_last = (i == config.depth_single_blocks - 1) &&
+                                           !pulid_run && !flux_dump_step && txt_img_mask == nullptr && !config.is_chroma;
+                if (can_trim_last) {
+                    img = block->forward_img_only(ctx, txt_img, vec, pe, n_txt_tok, n_img_tok, ss_mods);
+                    sd::ggml_graph_cut::mark_graph_cut(img, "flux.single_blocks." + std::to_string(i), "txt_img");
+                    trimmed_last = true;
+                } else {
+                    txt_img = block->forward(ctx, txt_img, vec, pe, txt_img_mask, ss_mods);
+                    sd::ggml_graph_cut::mark_graph_cut(txt_img, "flux.single_blocks." + std::to_string(i), "txt_img");
+                }
+                if (flux_dump_step && (i <= 4 || i == config.depth_single_blocks / 2 ||
+                                       i >= config.depth_single_blocks - 2)) {
+                    flux_dbg("sblk." + std::to_string(i), txt_img);
+                }
 
                 if (pulid_run && (i % config.pulid_single_interval == 0)) {
                     auto pulid_ca = std::dynamic_pointer_cast<PuLIDPerceiverAttentionCA>(
@@ -1163,18 +1327,23 @@ namespace Flux {
                 }
             }
 
-            img = ggml_view_3d(ctx->ggml_ctx,
-                               txt_img,
-                               txt_img->ne[0],
-                               img->ne[1],
-                               txt_img->ne[2],
-                               txt_img->nb[1],
-                               txt_img->nb[2],
-                               txt->ne[1] * txt_img->nb[1]);  // [N, n_img_token, hidden_size]
+            if (!trimmed_last) {
+                img = ggml_view_3d(ctx->ggml_ctx,
+                                   txt_img,
+                                   txt_img->ne[0],
+                                   img->ne[1],
+                                   txt_img->ne[2],
+                                   txt_img->nb[1],
+                                   txt_img->nb[2],
+                                   txt->ne[1] * txt_img->nb[1]);  // [N, n_img_token, hidden_size]
+            }
+
+            flux_dbg("pre_final", img);
 
             if (final_layer) {
                 img = final_layer->forward(ctx, img, vec);  // (N, T, patch_size ** 2 * out_channels)
             }
+            flux_dbg("out", img);
 
             return img;
         }

@@ -536,6 +536,12 @@ void sd_img_gen_params_init(sd_img_gen_params_t* sd_img_gen_params) {
     sd_img_gen_params->vae_tiling_params   = {false, false, 0, 0, 0.5f, 0.0f, 0.0f, nullptr};
     sd_cache_params_init(&sd_img_gen_params->cache);
     sd_hires_params_init(&sd_img_gen_params->hires);
+    sd_img_gen_params->phase        = "";
+    sd_img_gen_params->embeds_save  = "";
+    sd_img_gen_params->embeds_load  = "";
+    sd_img_gen_params->latents_save = "";
+    sd_img_gen_params->latents_load = "";
+    sd_img_gen_params->noise_load   = "";
 }
 
 char* sd_img_gen_params_to_str(const sd_img_gen_params_t* sd_img_gen_params) {

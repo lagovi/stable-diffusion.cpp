@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 
 #include "core/rng.hpp"
@@ -831,6 +832,55 @@ namespace sd::pipeline {
         return {};
     }
 
+    // ---- sequential process isolation (phase runs) ----
+    static bool save_tensor_raw(const char* path, const sd::Tensor<float>& t) {
+        FILE* f = fopen(path, "wb");
+        if (!f) {
+            LOG_ERROR("phase: cannot open %s for writing", path);
+            return false;
+        }
+        const auto& shp = t.shape();
+        int32_t nd = (int32_t) shp.size();
+        fwrite(&nd, sizeof(nd), 1, f);
+        for (int64_t d : shp) {
+            fwrite(&d, sizeof(d), 1, f);
+        }
+        fwrite(t.data(), sizeof(float), (size_t) t.numel(), f);
+        fclose(f);
+        return true;
+    }
+
+    static sd::Tensor<float> load_tensor_raw(const char* path) {
+        FILE* f = fopen(path, "rb");
+        if (!f) {
+            LOG_ERROR("phase: cannot open %s for reading", path);
+            return {};
+        }
+        int32_t nd = 0;
+        if (fread(&nd, sizeof(nd), 1, f) != 1 || nd < 1 || nd > 6) {
+            LOG_ERROR("phase: bad dims in %s", path);
+            fclose(f);
+            return {};
+        }
+        std::vector<int64_t> shp(nd);
+        if (fread(shp.data(), sizeof(int64_t), nd, f) != (size_t) nd) {
+            fclose(f);
+            return {};
+        }
+        int64_t n = 1;
+        for (int64_t d : shp) {
+            n *= d;
+        }
+        std::vector<float> data((size_t) n);
+        if (fread(data.data(), sizeof(float), (size_t) n, f) != (size_t) n) {
+            LOG_ERROR("phase: short read on %s", path);
+            fclose(f);
+            return {};
+        }
+        fclose(f);
+        return sd::Tensor<float>(shp, std::move(data));
+    }
+
     bool generate_image(StableDiffusionGGML* sd,
                         const sd_img_gen_params_t* sd_img_gen_params,
                         sd_image_t** images_out,
@@ -890,6 +940,29 @@ namespace sd::pipeline {
         }
         ImageGenerationLatents latents = std::move(*latents_opt);
 
+        const bool phase_vae  = sd_img_gen_params->phase && std::string(sd_img_gen_params->phase) == "vae";
+        const bool phase_text = sd_img_gen_params->phase && std::string(sd_img_gen_params->phase) == "text";
+        const bool phase_dit  = sd_img_gen_params->phase && std::string(sd_img_gen_params->phase) == "dit";
+        std::vector<sd::Tensor<float>> final_latents;
+        ImageGenerationEmbeds embeds{};
+        int64_t denoise_start = ggml_time_ms();
+        if (phase_vae) {
+            sd::Tensor<float> lats = load_tensor_raw(sd_img_gen_params->latents_load);
+            if (lats.empty()) {
+                LOG_ERROR("phase=vae: failed to load latents from %s", sd_img_gen_params->latents_load);
+                return false;
+            }
+            final_latents.push_back(std::move(lats));
+        } else {
+        if (phase_dit && sd_img_gen_params->embeds_load && sd_img_gen_params->embeds_load[0]) {
+            /* skip the text encoder entirely: load embeds dumped by phase=text */
+            embeds.cond.c_crossattn = load_tensor_raw(sd_img_gen_params->embeds_load);
+            if (embeds.cond.c_crossattn.empty()) {
+                LOG_ERROR("phase=dit: failed to load embeds from %s", sd_img_gen_params->embeds_load);
+                return false;
+            }
+            LOG_INFO("phase=dit: loaded embeds from %s", sd_img_gen_params->embeds_load);
+        } else {
         auto embeds_opt = prepare_image_generation_embeds(sd,
                                                           sd_img_gen_params,
                                                           &request,
@@ -899,9 +972,15 @@ namespace sd::pipeline {
         if (!embeds_opt.has_value()) {
             return false;
         }
-        ImageGenerationEmbeds embeds = std::move(*embeds_opt);
-        std::vector<sd::Tensor<float>> final_latents;
-        int64_t denoise_start = ggml_time_ms();
+        embeds = std::move(*embeds_opt);
+        }
+        if (phase_text) {
+            if (!save_tensor_raw(sd_img_gen_params->embeds_save, embeds.cond.c_crossattn)) {
+                return false;
+            }
+            LOG_INFO("phase=text: saved embeds to %s", sd_img_gen_params->embeds_save);
+            return true;
+        }
         for (int b = 0; b < request.batch_count; b++) {
             sd_cancel_mode_t cancel = sd->get_cancel_flag();
             if (cancel == SD_CANCEL_ALL) {
@@ -921,7 +1000,17 @@ namespace sd::pipeline {
 
             sd->rng->manual_seed(cur_seed);
             sd->sampler_rng->manual_seed(cur_seed);
-            sd::Tensor<float> noise = sd::randn_like<float>(latents.init_latent, sd->rng);
+            sd::Tensor<float> noise;
+            if (sd_img_gen_params->noise_load && sd_img_gen_params->noise_load[0]) {
+                noise = load_tensor_raw(sd_img_gen_params->noise_load);
+                if (noise.empty()) {
+                    LOG_ERROR("phase=dit: failed to load noise from %s", sd_img_gen_params->noise_load);
+                    return false;
+                }
+                LOG_INFO("phase=dit: using external noise from %s", sd_img_gen_params->noise_load);
+            } else {
+                noise = sd::randn_like<float>(latents.init_latent, sd->rng);
+            }
 
             sd::Tensor<float> x_0 = sd->sample(sd->diffusion_model,
                                                true,
@@ -951,6 +1040,13 @@ namespace sd::pipeline {
             int64_t sampling_end  = ggml_time_ms();
             if (!x_0.empty()) {
                 LOG_INFO("sampling completed, taking %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);
+                if (phase_dit) {
+                    if (!save_tensor_raw(sd_img_gen_params->latents_save, x_0)) {
+                        return false;
+                    }
+                    LOG_INFO("phase=dit: saved latents to %s", sd_img_gen_params->latents_save);
+                    return true;
+                }
                 final_latents.push_back(std::move(x_0));
                 continue;
             }
@@ -961,6 +1057,7 @@ namespace sd::pipeline {
                       (sampling_end - sampling_start) * 1.0f / 1000);
             return false;
         }
+        }  // end non-vae phase
         int64_t denoise_end = ggml_time_ms();
         LOG_INFO("generating %zu latent images completed, taking %.2fs",
                  final_latents.size(),
@@ -1113,6 +1210,12 @@ namespace sd::pipeline {
             LOG_INFO("hires fix completed, taking %.2fs", (hires_denoise_end - hires_denoise_start) * 1.0f / 1000);
 
             final_latents = std::move(hires_final_latents);
+        }
+
+        const char* free_core_env = std::getenv("SD_FREE_CORE_BEFORE_VAE");
+        if (free_core_env != nullptr && std::strcmp(free_core_env, "1") == 0) {
+            LOG_INFO("SD_FREE_CORE_BEFORE_VAE=1: releasing Core runners before VAE decode");
+            sd->reset_runners({StableDiffusionGGML::RunnerGroup::Core});
         }
 
         int num_images = 0;

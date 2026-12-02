@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <utility>
 
@@ -850,6 +853,29 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::f
             }
             auto debug_tensor = make_sd_tensor_from_ggml<float>(tensor);
             print_sd_tensor(debug_tensor, false, entry.second.c_str());
+            if (const char* dump_dir = getenv("SD_DUMP_DIR")) {
+                std::filesystem::create_directories(dump_dir);
+                std::string fname = entry.second;
+                for (auto& ch : fname) {
+                    if (ch == ':' || ch == '/' || ch == ' ') {
+                        ch = '_';
+                    }
+                }
+                auto path = std::filesystem::path(dump_dir) / (fname + ".bin");
+                FILE* df  = fopen(path.string().c_str(), "wb");
+                if (df != nullptr) {
+                    int32_t nd = static_cast<int32_t>(debug_tensor.shape().size());
+                    fwrite(&nd, sizeof(int32_t), 1, df);
+                    for (int64_t d : debug_tensor.shape()) {
+                        fwrite(&d, sizeof(int64_t), 1, df);
+                    }
+                    fwrite(debug_tensor.data(), sizeof(float), static_cast<size_t>(debug_tensor.numel()), df);
+                    fclose(df);
+                    LOG_INFO("dumped '%s' -> %s (%d dims, %lld elems)",
+                             entry.second.c_str(), path.string().c_str(), nd,
+                             static_cast<long long>(debug_tensor.numel()));
+                }
+            }
         }
     }
 

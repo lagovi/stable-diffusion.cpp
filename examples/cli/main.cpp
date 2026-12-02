@@ -1,9 +1,12 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -38,6 +41,7 @@ struct SDCliParams {
     int output_begin_idx    = -1;
     int compression_quality = 90;
     std::string image_path;
+    std::string prompt_file;
     std::string metadata_format = "text";
 
     sd_log_level_t log_level = SD_LOG_INFO;
@@ -72,6 +76,11 @@ struct SDCliParams {
              "path to the image or video to inspect (for metadata mode)",
              0,
              &image_path},
+            {"",
+             "--prompt-file",
+             "text file with one prompt per line: batch mode, models stay loaded between generations",
+             0,
+             &prompt_file},
             {"",
              "--metadata-format",
              "metadata output format, one of [text, json] (default: text)",
@@ -633,7 +642,37 @@ static bool apply_adetailer(sd_ctx_t* sd_ctx,
     return true;
 }
 
+// ---- sequential process isolation flags (parsed out before the CLI parser) ----
+static std::string g_phase, g_embeds_save, g_embeds_load, g_latents_save, g_latents_load, g_noise_load;
+
+static void extract_phase_args(int& argc, const char** argv) {
+    const char* names[]  = {"--phase", "--embeds-save", "--embeds-load", "--latents-save", "--latents-load", "--noise-load"};
+    std::string* slots[] = {&g_phase, &g_embeds_save, &g_embeds_load, &g_latents_save, &g_latents_load, &g_noise_load};
+    std::vector<const char*> out;
+    out.reserve(argc);
+    for (int i = 0; i < argc; i++) {
+        bool matched = false;
+        for (int k = 0; k < 6; k++) {
+            if (strcmp(argv[i], names[k]) == 0 && i + 1 < argc) {
+                *slots[k] = argv[i + 1];
+                i++;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            out.push_back(argv[i]);
+        }
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        argv[i] = out[i];
+    }
+    argv[out.size()] = nullptr;
+    argc             = (int) out.size();
+}
+
 int main(int argc, const char* argv[]) {
+    extract_phase_args(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--version") {
         std::cout << version_string() << "\n";
         return EXIT_SUCCESS;
@@ -646,6 +685,14 @@ int main(int argc, const char* argv[]) {
 
     sd_set_log_callback(sd_log_cb, (void*)&cli_params);
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
+
+    if (!cli_params.prompt_file.empty() && ctx_params.conditioning_cache_size == 0) {
+        // Batch-режим: одинаковые промпты из файла должны попадать в кеш,
+        // иначе текст-фаза повторится на каждую картинку. Кеш задаётся при
+        // new_sd_ctx — включать ДО создания контекста.
+        ctx_params.conditioning_cache_size = 1;
+        LOG_INFO("batch mode: conditioning cache enabled (capacity 1) for repeated prompts");
+    }
 
     if (cli_params.mode == METADATA) {
         MetadataReadOptions options;
@@ -877,6 +924,10 @@ int main(int argc, const char* argv[]) {
         }
     }
 
+#ifndef _WIN32
+    // One-shot CLI can safely free TE/DiT runners once latents are ready for VAE decode.
+    setenv("SD_FREE_CORE_BEFORE_VAE", "1", 0);
+#endif
     sd_ctx_params_t sd_ctx_params = ctx_params.to_sd_ctx_params_t();
 
     SDImageVec results;
@@ -899,13 +950,64 @@ int main(int argc, const char* argv[]) {
         const bool use_img_gen_params = cli_params.mode == IMG_GEN || cli_params.mode == ADETAILER;
         if (use_img_gen_params) {
             img_gen_params = gen_params.to_sd_img_gen_params_t();
+            img_gen_params.phase        = g_phase.c_str();
+            img_gen_params.embeds_save  = g_embeds_save.c_str();
+            img_gen_params.embeds_load  = g_embeds_load.c_str();
+            img_gen_params.latents_save = g_latents_save.c_str();
+            img_gen_params.latents_load = g_latents_load.c_str();
+            img_gen_params.noise_load   = g_noise_load.c_str();
         }
 
         if (cli_params.mode == IMG_GEN) {
-            sd_image_generation_result_t* generated = nullptr;
-            generate_image(sd_ctx.get(), &img_gen_params, &generated);
-            results.adopt(generated, ctx_params.lora_model_dir);
-            num_results = results.count();
+            if (!cli_params.prompt_file.empty()) {
+                // Batch-режим: серия промптов на горячих весах (один new_sd_ctx).
+                // Одинаковые промпты попадают в conditioning-кеш (текст-фаза
+                // один раз), разные — кодируются на каждую картинку.
+                std::vector<std::string> prompts;
+                {
+                    std::ifstream pf(cli_params.prompt_file);
+                    std::string line;
+                    while (std::getline(pf, line)) {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                        if (!line.empty()) prompts.push_back(line);
+                    }
+                }
+                if (prompts.empty()) {
+                    LOG_ERROR("--prompt-file '%s' is empty", cli_params.prompt_file.c_str());
+                    return 1;
+                }
+                if (ctx_params.conditioning_cache_size == 0) {
+                    ctx_params.conditioning_cache_size = 1;
+                }
+                LOG_INFO("batch mode: %d prompts from '%s'", (int) prompts.size(), cli_params.prompt_file.c_str());
+                results.reserve(prompts.size());
+                for (size_t i = 0; i < prompts.size(); i++) {
+                    img_gen_params.prompt = prompts[i].c_str();
+                    if (gen_params.seed > 0) {
+                        img_gen_params.seed = gen_params.seed + (int64_t) i;
+                    }
+                    const auto batch_t0 = std::chrono::steady_clock::now();
+                    sd_image_generation_result_t* generated = nullptr;
+                    generate_image(sd_ctx.get(), &img_gen_params, &generated);
+                    const double batch_dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - batch_t0).count();
+                    LOG_INFO("batch: image %d/%d done, taking %.1fs", (int) i + 1, (int) prompts.size(), batch_dt);
+                    if (generated) {
+                        for (int k = 0; k < generated->count; ++k) {
+                            const int idx = results.count();
+                            results.push_back(generated->items[k].image);
+                            generated->items[k].image = {};
+                            results.append_generation_info(idx, generated->items[k].generation_info, ctx_params.lora_model_dir);
+                        }
+                        free_sd_image_generation_result(generated);
+                    }
+                }
+                num_results = results.count();
+            } else {
+                sd_image_generation_result_t* generated = nullptr;
+                generate_image(sd_ctx.get(), &img_gen_params, &generated);
+                results.adopt(generated, ctx_params.lora_model_dir);
+                num_results = results.count();
+            }
         } else if (cli_params.mode == ADETAILER) {
             num_results = 1;
             results.push_back(gen_params.init_image.release());
@@ -923,8 +1025,12 @@ int main(int argc, const char* argv[]) {
         }
 
         if (!results) {
-            LOG_ERROR("generate failed");
-            return 1;
+            if (g_phase.empty()) {
+                LOG_ERROR("generate failed");
+                return 1;
+            }
+            LOG_INFO("phase '%s' completed", g_phase.c_str());
+            return 0;
         }
 
         if (use_img_gen_params &&

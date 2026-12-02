@@ -2,6 +2,8 @@
 #define __SD_MODEL_VAE_VAE_HPP__
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "core/tensor_ggml.hpp"
@@ -130,6 +132,7 @@ protected:
                                     const char* error_message,
                                     bool silent = false) {
         auto on_processing = [&](const sd::Tensor<float>& input_tile) {
+            ggml_sd_vae_gn_reset_seq();
             auto output_tile = compute_with_temporal_tiling(
                 n_threads,
                 input_tile,
@@ -347,6 +350,41 @@ public:
                 LOG_VERBOSE("VAE decode tile size: %dx%d pixels (%dx%d latent)",
                             tile_size_w * scale_factor, tile_size_h * scale_factor, tile_size_w, tile_size_h);
             }
+            bool gn_active      = false;
+            int64_t iw          = input.shape()[0];
+            int64_t ih          = input.shape()[1];
+            const int gn_ds     = std::max<int>(2, static_cast<int>((std::max(iw, ih) + 31) / 32));
+            if (input.dim() <= 4 && (iw > tile_size_w || ih > tile_size_h) &&
+                iw >= gn_ds * 4 && ih >= gn_ds * 4) {
+                int64_t pw                  = iw / gn_ds;
+                int64_t ph                  = ih / gn_ds;
+                int64_t planes              = input.numel() / (iw * ih);
+                std::vector<int64_t> pshape = input.shape();
+                pshape[0]                   = pw;
+                pshape[1]                   = ph;
+                sd::Tensor<float> proxy     = sd::Tensor<float>::zeros(std::move(pshape));
+                for (int64_t p = 0; p < planes; ++p) {
+                    const float* src_p = input.data() + p * iw * ih;
+                    float* dst_p       = proxy.data() + p * pw * ph;
+                    for (int64_t py = 0; py < ph; ++py) {
+                        const float* src_row = src_p + (py * gn_ds) * iw;
+                        float* dst_row       = dst_p + py * pw;
+                        for (int64_t px = 0; px < pw; ++px) {
+                            dst_row[px] = src_row[px * gn_ds];
+                        }
+                    }
+                }
+                ggml_sd_vae_gn_reset_seq();
+                ggml_sd_vae_gn_set_mode(1, 1.0f);
+                auto proxy_out = compute_with_temporal_tiling(n_threads, proxy, VAETemporalDirection::DECODE, tiling_params);
+                runner_end();
+                if (!proxy_out.empty()) {
+                    ggml_sd_vae_gn_set_mode(2, 1.0f);
+                    gn_active = true;
+                } else {
+                    ggml_sd_vae_gn_set_mode(0, 1.0f);
+                }
+            }
             output = tiled_compute(
                 input,
                 n_threads,
@@ -362,6 +400,9 @@ public:
                 tiling_params,
                 "vae decode compute failed while processing a tile",
                 silent);
+            if (gn_active) {
+                ggml_sd_vae_gn_set_mode(0, 1.0f);
+            }
         } else {
             output = compute_with_temporal_tiling(n_threads,
                                                   input,

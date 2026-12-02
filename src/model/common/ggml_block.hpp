@@ -211,6 +211,17 @@ public:
         return it != params.end() && it->second != nullptr && ggml_is_quantized(it->second->type);
     }
 
+    ggml_tensor* forward_out_slice(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t row_off, int64_t n_out) {
+        ggml_tensor* w = params["weight"];
+        if (bias || has_weight_scale || ctx->weight_adapter != nullptr ||
+            w->type == GGML_TYPE_I8 || w->type == GGML_TYPE_F8_E4M3 || w->type == GGML_TYPE_F8_E5M2) {
+            return nullptr;
+        }
+        const float eff_scale = ctx->linear_scale > 0.f ? ctx->linear_scale : this->scale;
+        ggml_tensor* w_sub = ggml_view_2d(ctx->ggml_ctx, w, w->ne[0], n_out, w->nb[1], row_off * w->nb[1]);
+        return ggml_ext_linear(ctx->ggml_ctx, x, w_sub, nullptr, force_prec_f32, eff_scale);
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         ggml_tensor* w            = params["weight"];
         const float scale         = ctx->linear_scale > 0.f ? ctx->linear_scale : this->scale;
